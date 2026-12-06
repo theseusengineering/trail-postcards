@@ -482,6 +482,10 @@ function writeHeader(io, h) {
   io.bits(10, h.W - 1); io.bits(10, h.H - 1); io.bits(1, h.gray ? 1 : 0); io.bits(2, h.cw); io.bits(5, h.maxPlane);
   io.bits(1, h.roi ? 1 : 0);
   if (h.roi) { io.bits(8, h.roi.cx); io.bits(8, h.roi.cy); io.bits(7, h.roi.r); io.bits(2, h.roi.g); }
+  writeMeta(io, h);
+}
+// time / location / caption: shared by every codec version
+function writeMeta(io, h) {
   io.bits(1, h.time != null ? 1 : 0); if (h.time != null) io.bits(24, h.time);
   io.bits(1, h.loc ? 1 : 0);
   if (h.loc) {
@@ -494,6 +498,9 @@ function readHeader(io) {
   const h = {};
   h.W = io.bits(10) + 1; h.H = io.bits(10) + 1; h.gray = !!io.bits(1); h.cw = io.bits(2); h.maxPlane = io.bits(5);
   if (io.bits(1)) h.roi = { cx: io.bits(8), cy: io.bits(8), r: io.bits(7), g: io.bits(2) };
+  return readMeta(io, h);
+}
+function readMeta(io, h) {
   if (io.bits(1)) h.time = io.bits(24);
   if (io.bits(1)) h.loc = { lat: io.bits(23) / 8388607 * 180 - 90, lon: io.bits(24) / 16777215 * 360 - 180 };
   if (io.bits(1)) h.caption = decodeCaption(io);
@@ -619,9 +626,9 @@ function maxBytesForChars(chars, alpha) {
   let n = 1; while (digitsFor(n + 1, A) <= avail) n++;
   return n;
 }
-function packPart(seg, id, idx, total, alpha) {
+function packPart(seg, id, idx, total, alpha, ver) {
   const A = ALPHAS[alpha || 'TP1'];
-  const h = [ (VERSION << 5) | (id >> 7), ((id & 127) << 1) | (idx >> 2), ((idx & 3) << 6) | ((total - 1) << 3), 0, 0,
+  const h = [ ((ver || VERSION) << 5) | (id >> 7), ((id & 127) << 1) | (idx >> 2), ((idx & 3) << 6) | ((total - 1) << 3), 0, 0,
               (seg.count >> 16) & 255, (seg.count >> 8) & 255, seg.count & 255 ];
   const bytes = h.concat(seg.bytes);
   const c = crc16(bytes.slice(0, 3).concat(bytes.slice(5)));
@@ -657,9 +664,9 @@ function parseParts(text) {
     const total = ((bytes[2] >> 3) & 7) + 1;
     const crc = (bytes[3] << 8) | bytes[4];
     if (crc16(bytes.slice(0, 3).concat(bytes.slice(5))) !== crc) { fail({ error: "corrupt", id, idx, total }); continue; }
-    if (ver !== VERSION) { fail({ error: "version", ver }); continue; }
+    if (ver !== 1 && ver !== 2) { fail({ error: "version", ver }); continue; }   // 1 = wavelet, 2 = neural
     const count = (bytes[5] << 16) | (bytes[6] << 8) | bytes[7];
-    parts.push({ id, idx, total, seg: { bytes: bytes.slice(PART_HDR), count }, text: A.mark + chars.join('') });
+    parts.push({ ver, id, idx, total, seg: { bytes: bytes.slice(PART_HDR), count }, text: A.mark + chars.join('') });
     pos = j;                                                            // skip the whole valid part
   }
   return parts;
@@ -716,6 +723,7 @@ function encode(src, opt) {
 
 /* decode(parts: [{idx, seg}] from parseParts, same id) -> {w,h,rgba,header,used,total} using longest prefix */
 function decode(parts) {
+  if (parts.length && parts[0].ver === 2) throw new Error('neural postcard: use TPNeural.decodeParts');
   const byIdx = {}; for (const p of parts) byIdx[p.idx] = p;
   const segs = []; let i = 0;
   while (byIdx[i]) { segs.push(byIdx[i].seg); i++; }
@@ -728,6 +736,7 @@ function timeToDate(t) { return new Date(EPOCH + t * 60000); }
 function dateToTime(d) { return Math.max(0, Math.min(16777215, Math.floor((d.getTime() - EPOCH) / 60000))); }
 
 const api = { encode, decode, parseParts, encodeAt, decodeSegments, packPart, maxBytesForChars, resize, upscaleBilinear, upscale,
-  timeToDate, dateToTime, ALPHA, MARK, ALPHAS, FULL94, hasPart, VERSION, TUNE, setLimit: (v) => { LIMIT = v; } };
+  timeToDate, dateToTime, ALPHA, MARK, ALPHAS, FULL94, hasPart, VERSION, TUNE, setLimit: (v) => { LIMIT = v; },
+  _internal: { Enc, Dec, Model, p0of, upd, writeMeta, readMeta, mse, PART_HDR, TOP, STOP } };
 if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.TPCodec = api;
 })(typeof self !== 'undefined' ? self : this);

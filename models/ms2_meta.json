@@ -1,0 +1,110 @@
+{
+ "q": 2,
+ "N": 128,
+ "M": 192,
+ "hs_dtype": "float16",
+ "hs": [
+  {
+   "kind": "deconv",
+   "shape": [
+    128,
+    192,
+    5,
+    5
+   ],
+   "w": 0,
+   "b": 614400
+  },
+  {
+   "kind": "deconv",
+   "shape": [
+    192,
+    288,
+    5,
+    5
+   ],
+   "w": 614592,
+   "b": 1996992
+  },
+  {
+   "kind": "conv",
+   "shape": [
+    384,
+    288,
+    3,
+    3
+   ],
+   "w": 1997280,
+   "b": 2992608
+  }
+ ],
+ "tables": {
+  "z_medians": {
+   "off": 0,
+   "n": 128,
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "z_cdf": {
+   "off": 512,
+   "n": 8320,
+   "dtype": "uint32",
+   "shape": [
+    128,
+    65
+   ]
+  },
+  "z_cdf_len": {
+   "off": 33792,
+   "n": 128,
+   "dtype": "int32",
+   "shape": [
+    128
+   ]
+  },
+  "z_offset": {
+   "off": 34304,
+   "n": 128,
+   "dtype": "int32",
+   "shape": [
+    128
+   ]
+  },
+  "scale_table": {
+   "off": 34816,
+   "n": 64,
+   "dtype": "float32",
+   "shape": [
+    64
+   ]
+  },
+  "y_cdf": {
+   "off": 35072,
+   "n": 200512,
+   "dtype": "uint32",
+   "shape": [
+    64,
+    3133
+   ]
+  },
+  "y_cdf_len": {
+   "off": 837120,
+   "n": 64,
+   "dtype": "int32",
+   "shape": [
+    64
+   ]
+  },
+  "y_offset": {
+   "off": 837376,
+   "n": 64,
+   "dtype": "int32",
+   "shape": [
+    64
+   ]
+  }
+ },
+ "scale_bound": 0.10999999940395355
+}

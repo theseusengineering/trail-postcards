@@ -10,6 +10,7 @@
 <meta name="theme-color" content="#f6f1e7">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
 <title>Trail Postcards</title>
 <style>
 :root{
@@ -101,7 +102,7 @@ ol.help{padding-left:20px;margin:6px 0} ol.help li{margin:6px 0}
         <button data-a="0" class="on">Free</button><button data-a="1.3333">4:3</button><button data-a="0.75">3:4</button><button data-a="1">1:1</button><button data-a="1.7778">16:9</button>
       </div>
       <div id="focusOpts" class="hide" style="margin-top:10px">
-        <p class="muted" style="margin:0 0 6px">Tap the most important part (a face, the summit). It gets extra detail.</p>
+        <p class="muted" style="margin:0 0 6px">Tap the most important part (a face, the summit). It gets extra detail, but the postcard uses the classic codec, which is less sharp overall.</p>
         <div class="row"><span class="muted">Size</span><input id="focusSize" class="grow" type="range" min="8" max="60" value="25"><button class="btn-ghost" id="focusClear">Clear</button></div>
       </div>
     </div>
@@ -110,7 +111,7 @@ ol.help{padding-left:20px;margin:6px 0} ol.help li{margin:6px 0}
       <h2>Messages to use</h2>
       <div class="seg" id="partsSeg"></div>
       <p class="muted" id="partsHint" style="margin:8px 0 0"></p>
-      <div class="switch" style="margin-top:8px"><span>Black &amp; white <span class="muted">(sharper)</span></span><input type="checkbox" id="gray"></div>
+      <div class="switch" style="margin-top:8px"><span>Black &amp; white <span class="muted">(classic codec)</span></span><input type="checkbox" id="gray"></div>
       <div class="switch"><span>Add my location</span><input type="checkbox" id="useLoc"></div>
       <label class="field"><span>Caption (optional, rides along almost free)</span><input type="text" id="caption" maxlength="140" placeholder="Made it to the summit!"></label>
       <button class="btn-big btn-orange" id="makeBtn" style="margin-top:14px">Make postcard</button>
@@ -166,10 +167,17 @@ ol.help{padding-left:20px;margin:6px 0} ol.help li{margin:6px 0}
     <h2>How it works</h2>
     <ol class="help">
       <li><b>Sending:</b> Send tab → choose photo → crop → <i>Make postcard</i>. Copy each message and send it to the other person in the ZOLEO app.</li>
-      <li><b>Receiving:</b> in ZOLEO, press and hold each postcard message → Copy → Receive tab → <i>Paste message</i>. The photo appears after message 1 and gets sharper with each one.</li>
+      <li><b>Receiving:</b> in ZOLEO, press and hold each postcard message → Copy → Receive tab → <i>Paste message</i>, in any order. The photo appears once every message is in. (Classic postcards show a rough version after message 1.)</li>
       <li>Messages start with <span class="pill">TP2:</span> (or <span class="pill">TP1:</span>). Don't edit them. Extra text around them doesn't matter.</li>
     </ol>
     <div class="warn" id="installHint">Before you lose signal: open this page once with internet. On iPhone Safari, tap Share → <b>Add to Home Screen</b> so it works fully offline.</div>
+  </div>
+  <div class="card">
+    <h2>Photo engine</h2>
+    <p class="muted" style="margin-top:0">Postcards use a small neural network that gives noticeably sharper photos from the same messages. It is a one-time download of about 30 MB (about 20 MB if you only receive), kept on this phone for offline use.</p>
+    <p id="engStat" style="margin:6px 0"></p>
+    <button class="btn-soft" id="engBtn">Download now</button>
+    <div class="switch" style="margin-top:8px"><span>Neural codec <span class="muted">(off = classic codec: less sharp, but shows a preview from the first message)</span></span><input type="checkbox" id="setNeural"></div>
   </div>
   <div class="card">
     <h2>Message size</h2>
@@ -219,7 +227,7 @@ const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { toast('Storage full: delete some history'); } },
 };
-const settings = Object.assign({ chars: 900, parts: 4, alpha: 'TP2' }, LS.get('tp_settings', {}));
+const settings = Object.assign({ chars: 900, parts: 4, alpha: 'TP2', neural: true }, LS.get('tp_settings', {}));
 const saveSettings = () => LS.set('tp_settings', settings);
 $('#ver').textContent = C.VERSION;
 
@@ -283,10 +291,22 @@ function metaText(h) {
   return bits.join(' · ');
 }
 function esc(s) { return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
-function decodeTexts(texts) {
+// Decode any postcard. Classic (v1) decodes right here; neural (v2) runs in the worker and is cached.
+// Returns null (nothing), {missing:[...], total} (neural, incomplete) or {w,h,rgba,header,...}.
+const decCache = new Map();
+async function decodeAny(texts) {
   const ps = C.parseParts(texts.join('\n')).filter((p) => !p.error);
-  return ps.length ? C.decode(ps) : null;
+  if (!ps.length) return null;
+  const one = ps.filter((p) => p.id === ps[0].id && p.ver === ps[0].ver);
+  if (one[0].ver !== 2) return C.decode(one);
+  const key = one.map((p) => p.text).sort().join('|');
+  if (decCache.has(key)) return decCache.get(key);
+  const r = await rpc('ndecode', { texts: one.map((p) => p.text) });
+  if (!r.missing) { decCache.set(key, r); if (decCache.size > 24) decCache.delete(decCache.keys().next().value); }
+  return r;
 }
+function cacheDecoded(parts, d) { decCache.set(C.parseParts(parts.join('\n')).map((p) => p.text).sort().join('|'), d); }
+function partsVer(parts) { const p = C.parseParts(parts[0] || '')[0]; return p && !p.error ? p.ver : 1; }
 
 // ================================================================ SEND
 let work = null, crop = null, aspect = 0, focus = null, mode = 'crop', drag = null;
@@ -426,24 +446,32 @@ function getLocation() {
   });
 }
 
-let worker = null;
-function runEncode(src, opt, onProgress) {
+// Background worker (worker.js): encoding and neural decoding. rpc(cmd, args, onProgress) -> Promise
+let worker = null, rpcSeq = 0;
+const rpcWait = {};
+function rpc(cmd, args, onProgress) {
   return new Promise((resolve, reject) => {
-    try {
-      if (!worker) worker = new Worker('worker.js');
-    } catch (e) { worker = null; }
-    if (!worker) { // fallback: main thread
-      setTimeout(() => { try { const r = C.encode(src, opt); resolve(r); } catch (e) { reject(e); } }, 30);
-      return;
+    if (!worker) {
+      try { worker = new Worker('worker.js'); } catch (e) { worker = null; }
+      if (!worker) {
+        if (cmd === 'encode') setTimeout(() => { try { resolve(C.encode(args.src, args.opt)); } catch (e) { reject(e); } }, 30);
+        else reject(new Error('This browser cannot run the photo engine'));
+        return;
+      }
+      worker.onmessage = (e) => {
+        const m = e.data, w = rpcWait[m.rid]; if (!w) return;
+        if (m.type === 'progress') { w.onProgress && w.onProgress(m); return; }
+        delete rpcWait[m.rid];
+        if (m.type === 'done') w.resolve(m);
+        else { const err = new Error(m.msg); err.code = m.code; w.reject(err); }
+      };
+      worker.onerror = (e) => {
+        worker = null;
+        for (const k in rpcWait) { rpcWait[k].reject(new Error(e.message || 'worker failed')); delete rpcWait[k]; }
+      };
     }
-    worker.onmessage = (e) => {
-      const m = e.data;
-      if (m.type === 'progress') onProgress && onProgress(m.s);
-      else if (m.type === 'done') resolve(m);
-      else reject(new Error(m.msg));
-    };
-    worker.onerror = (e) => { worker = null; reject(new Error(e.message || 'worker failed')); };
-    worker.postMessage({ src, opt });
+    const rid = ++rpcSeq; rpcWait[rid] = { resolve, reject, onProgress };
+    worker.postMessage({ rid, cmd, args });
   });
 }
 
@@ -468,7 +496,18 @@ $('#makeBtn').onclick = async () => {
     }
     const opt = { parts: partsChoice, chars: settings.chars, alpha: settings.alpha, gray: $('#gray').checked, caption: $('#caption').value.trim() || undefined,
                   time: C.dateToTime(new Date()), loc: loc || undefined, roi: roi || undefined };
-    const r = await runEncode({ w, h, data }, opt, (sz) => setBtn('Trying ' + sz + 'px…'));
+    let r = null;
+    if (settings.neural && !opt.gray && !opt.roi) {
+      try {
+        setBtn('Starting photo engine…');
+        r = await rpc('nencode', { src: { w, h, data }, opt }, (m) => setBtn('Fitting photo… ' + m.s + ' px'));
+        cacheDecoded(r.parts, r.decoded);
+      } catch (e) {
+        console.warn(e); r = null;
+        toast((e.code === 'ENGINE' ? 'Photo engine not downloaded yet' : 'Neural codec failed (' + e.message + ')') + '. Using the classic codec.', 4500);
+      }
+    }
+    if (!r) r = await rpc('encode', { src: { w, h, data }, opt }, (m) => setBtn('Trying ' + m.s + 'px…'));
     const out = { id: r.id, parts: r.parts, copied: r.parts.map(() => false), ts: Date.now() };
     LS.set('tp_out', out);
     addHistory('sent', r.id, r.parts);
@@ -481,18 +520,22 @@ $('#makeBtn').onclick = async () => {
 function renderOutgoing(out, quiet) {
   if (!out) return;
   $('#outCard').classList.remove('hide');
-  const n = out.parts.length;
+  const n = out.parts.length, neural = partsVer(out.parts) === 2;
   const sl = $('#outSlider'); sl.max = n; sl.value = n;
-  $('#outSliderWrap').classList.toggle('hide', n < 2);
-  const cache = {};
-  const show = (k) => {
-    if (!cache[k]) cache[k] = decodeTexts(out.parts.slice(0, k));
-    const d = cache[k]; drawDecoded($('#outCanvas'), d);
+  $('#outSliderWrap').classList.toggle('hide', n < 2 || neural);
+  const token = renderOutgoing.token = {};
+  const show = async (k) => {
+    let d;
+    try { d = await decodeAny(out.parts.slice(0, k)); } catch (e) { $('#outStats').textContent = 'Preview unavailable: ' + e.message; return; }
+    if (renderOutgoing.token !== token || !d || d.missing) return;
+    drawDecoded($('#outCanvas'), d);
     $('#outCap').textContent = d.header.caption || ''; $('#outMeta').innerHTML = metaText(d.header);
     $('#outSliderLab').textContent = k === n ? 'After all ' + n + ' messages' : 'If only ' + k + ' of ' + n + ' arrive';
-    $('#outStats').textContent = d.w + '×' + d.h + ' px · ' + n + ' message' + (n > 1 ? 's' : '') + ' · ' + out.parts.reduce((a, p) => a + p.length, 0) + ' characters';
+    $('#outStats').textContent = d.w + '×' + d.h + ' px · ' + n + ' message' + (n > 1 ? 's' : '') + ' · ' + out.parts.reduce((a, p) => a + p.length, 0) + ' characters · ' +
+      (neural ? 'neural codec (all ' + n + ' needed)' : 'classic codec');
   };
   sl.oninput = () => show(+sl.value);
+  $('#outStats').textContent = neural ? 'Drawing preview…' : '';
   show(n);
   const list = $('#copyList'); list.innerHTML = '';
   out.parts.forEach((p, i) => {
@@ -519,7 +562,7 @@ function addIncomingText(text) {
   let added = 0, bad = 0, dup = 0;
   for (const p of ps) {
     if (p.error) { bad++; continue; }
-    if (!incoming || incoming.id !== p.id) incoming = { id: p.id, total: p.total, parts: {}, ts: Date.now() };
+    if (!incoming || incoming.id !== p.id || (incoming.ver || 1) !== p.ver) incoming = { id: p.id, ver: p.ver, total: p.total, parts: {}, ts: Date.now() };
     if (incoming.parts[p.idx]) { dup++; continue; }
     incoming.parts[p.idx] = p.text; added++;
   }
@@ -551,16 +594,33 @@ function renderIncoming() {
   for (let i = 0; i < incoming.total; i++) {
     const d = document.createElement('div'); d.className = 'dot' + (incoming.parts[i] ? ' ok' : ''); d.textContent = i + 1; dots.appendChild(d);
   }
-  const have = Object.keys(incoming.parts).length;
+  const have = Object.keys(incoming.parts).length, total = incoming.total;
+  const token = renderIncoming.token = {}, status = (t) => { if (renderIncoming.token === token) $('#recvStatus').textContent = t; };
+  if (incoming.ver === 2) {
+    if (have < total) {
+      const miss = []; for (let i = 0; i < total; i++) if (!incoming.parts[i]) miss.push(i + 1);
+      status('Got ' + have + ' of ' + total + '. Waiting for message' + (miss.length > 1 ? 's ' : ' ') + miss.join(', ') + '. The photo appears once all ' + total + ' are in.');
+      $('#recvCard').classList.add('hide'); return;
+    }
+    status('All ' + total + ' messages received. Developing the photo…');
+    decodeAny(Object.values(incoming.parts)).then((dec) => {
+      if (renderIncoming.token !== token || !dec || dec.missing) return;
+      $('#recvCard').classList.remove('hide');
+      drawDecoded($('#inCanvas'), dec);
+      $('#inCap').textContent = dec.header.caption || ''; $('#inMeta').innerHTML = metaText(dec.header);
+      status('All ' + total + ' messages received.');
+    }).catch((e) => status(e.code === 'ENGINE' ? 'All messages are in, but the photo engine is not downloaded yet. Connect to the internet and open this page again.' : 'Could not develop this postcard: ' + e.message));
+    return;
+  }
   let prefix = 0; while (incoming.parts[prefix]) prefix++;
-  if (!prefix) { $('#recvStatus').textContent = 'Waiting for message 1. It carries the start of the photo.'; $('#recvCard').classList.add('hide'); return; }
-  const dec = decodeTexts(Object.values(incoming.parts));
+  if (!prefix) { status('Waiting for message 1. It carries the start of the photo.'); $('#recvCard').classList.add('hide'); return; }
+  const dec = C.decode(C.parseParts(Object.values(incoming.parts).join('\n')).filter((p) => !p.error));
   $('#recvCard').classList.remove('hide');
   drawDecoded($('#inCanvas'), dec);
   $('#inCap').textContent = dec.header.caption || ''; $('#inMeta').innerHTML = metaText(dec.header);
-  $('#recvStatus').textContent = have === incoming.total ? 'All ' + have + ' messages received.' :
-    prefix < have ? 'Showing ' + prefix + ' of ' + incoming.total + '. Waiting for message ' + (prefix + 1) + '.' :
-    'Showing ' + prefix + ' of ' + incoming.total + '. It gets sharper with each message.';
+  status(have === total ? 'All ' + have + ' messages received.' :
+    prefix < have ? 'Showing ' + prefix + ' of ' + total + '. Waiting for message ' + (prefix + 1) + '.' :
+    'Showing ' + prefix + ' of ' + total + '. It gets sharper with each message.');
 }
 $('#recvClear').onclick = () => { incoming = null; LS.set('tp_in', null); renderIncoming(); };
 async function savePhoto(srcCanvas) {
@@ -581,26 +641,32 @@ function addHistory(dir, id, parts) {
   if (i >= 0) h.splice(i, 1);
   h.unshift(e); LS.set('tp_hist', h.slice(0, 60));
 }
-function renderHistory() {
+async function renderHistory() {
   const h = LS.get('tp_hist', []), el = $('#hist'); el.innerHTML = '';
   $('#histEmpty').classList.toggle('hide', h.length > 0);
+  const token = renderHistory.token = {}, jobs = [];
   h.forEach((e) => {
     const it = document.createElement('div'); it.className = 'item';
     const cv = document.createElement('canvas'); it.appendChild(cv);
     const lab = document.createElement('div'); lab.className = 'lab'; it.appendChild(lab);
     el.appendChild(it);
-    setTimeout(() => {
+    const when = '<b>' + (e.dir === 'sent' ? 'Sent' : 'Received') + '</b> · ' + new Date(e.ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+    lab.innerHTML = when;
+    jobs.push(async () => {
       try {
-        const d = decodeTexts(e.parts); drawDecoded(cv, d, true);
-        lab.innerHTML = '<b>' + (e.dir === 'sent' ? 'Sent' : 'Received') + '</b> · ' + new Date(e.ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) +
-          (d.header.caption ? '<br>' + esc(d.header.caption.slice(0, 40)) : '');
-      } catch (err) { lab.textContent = 'Could not decode'; }
-    }, 0);
+        const d = await decodeAny(e.parts);
+        if (!d) throw new Error('empty');
+        if (d.missing) { lab.innerHTML = when + '<br>' + (e.parts.length) + ' of ' + d.total + ' messages'; return; }
+        drawDecoded(cv, d, true);
+        lab.innerHTML = when + (d.header.caption ? '<br>' + esc(d.header.caption.slice(0, 40)) : '');
+      } catch (err) { lab.innerHTML = when + '<br>' + (err.code === 'ENGINE' ? 'Needs the photo engine' : 'Could not decode'); }
+    });
     it.onclick = () => {
       if (e.dir === 'sent') { const out = { id: e.id, parts: e.parts, copied: e.parts.map(() => false), ts: e.ts }; LS.set('tp_out', out); showTab('send'); $('#pickCard').classList.remove('hide'); $('#editor').classList.add('hide'); renderOutgoing(out); }
-      else { incoming = { id: e.id, total: C.parseParts(e.parts[0])[0].total, parts: {}, ts: e.ts }; C.parseParts(e.parts.join('\n')).forEach((p) => { if (!p.error) incoming.parts[p.idx] = p.text; }); LS.set('tp_in', incoming); showTab('recv'); renderIncoming(); }
+      else { const p0 = C.parseParts(e.parts[0])[0]; incoming = { id: e.id, ver: p0.ver, total: p0.total, parts: {}, ts: e.ts }; C.parseParts(e.parts.join('\n')).forEach((p) => { if (!p.error) incoming.parts[p.idx] = p.text; }); LS.set('tp_in', incoming); showTab('recv'); renderIncoming(); }
     };
   });
+  for (const job of jobs) { if (renderHistory.token !== token) return; await job(); }
 }
 $('#clearHist').onclick = () => { if (confirm('Delete all saved postcards on this phone?')) { LS.set('tp_hist', []); renderHistory(); toast('History deleted'); } };
 
@@ -619,7 +685,7 @@ $('#testBtn').onclick = async () => {
     d[i] = cols[0] * k; d[i + 1] = cols[1] * k; d[i + 2] = cols[2] * k; d[i + 3] = 255;
     if (((x >> 4) + (y >> 4)) % 2 === 0 && y > h * 0.75) { d[i] = d[i + 1] = d[i + 2] = 255; }
   }
-  const r = await runEncode({ w, h, data: d }, { parts: 1, chars: settings.chars, alpha: settings.alpha, size: 192, caption: 'Test card: ' + settings.chars + ' characters' });
+  const r = await rpc('encode', { src: { w, h, data: d }, opt: { parts: 1, chars: settings.chars, alpha: settings.alpha, size: 192, caption: 'Test card: ' + settings.chars + ' characters' } });
   if (await copyText(r.parts[0])) toast('Copied a ' + r.parts[0].length + '-character test postcard', 3000);
 };
 
@@ -694,12 +760,62 @@ $('#ctCheck').onclick = async () => {
 $('#ctBox').addEventListener('input', () => { const v = $('#ctBox').value; if (v.includes('TPT:')) { ctAdd(v); $('#ctBox').value = ''; } });
 ctRender();
 
+// ================================================================ PHOTO ENGINE (download once, keep offline)
+// Must match MODELS in sw.js. Receive files first, then the sender-only encoders.
+const ENGINE_CACHE = 'tp-models-1';
+const ENGINE_RECV = ['vendor/ort.wasm.min.js', 'vendor/ort-wasm-simd-threaded.mjs', 'vendor/ort-wasm-simd-threaded.wasm',
+  ...[1, 2].flatMap((q) => ['models/ms' + q + '_meta.json', 'models/ms' + q + '_tables.bin', 'models/ms' + q + '_hs.bin', 'models/ms' + q + '_dec.onnx'])];
+const ENGINE_SEND = ['models/ms1_enc.onnx', 'models/ms2_enc.onnx'];
+const ENGINE_ALL = ENGINE_RECV.concat(ENGINE_SEND);
+let engineBusy = false;
+async function engineMissing() {
+  if (!('caches' in window)) return ENGINE_ALL.slice();
+  const c = await caches.open(ENGINE_CACHE), miss = [];
+  for (const f of ENGINE_ALL) if (!(await c.match(f))) miss.push(f);
+  return miss;
+}
+async function engineStatus(msg) {
+  const el = $('#engStat');
+  if (msg) { el.textContent = msg; return; }
+  const miss = await engineMissing();
+  const recvOk = !miss.some((f) => ENGINE_RECV.includes(f));
+  el.innerHTML = !miss.length ? '<span class="pill">✓ Downloaded, works offline</span>' :
+    recvOk ? '<span class="pill">✓ Receiving works offline</span> <span class="muted">Sending part not downloaded yet.</span>' :
+    '<span class="muted">Not downloaded yet' + (navigator.onLine ? '.' : ' (needs internet).') + '</span>';
+  $('#engBtn').classList.toggle('hide', !miss.length);
+}
+async function engineDownload(manual) {
+  if (engineBusy || !('caches' in window)) return;
+  if (!navigator.onLine && !manual) return;
+  engineBusy = true; $('#engBtn').disabled = true;
+  try {
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    const c = await caches.open(ENGINE_CACHE), miss = await engineMissing();
+    let i = 0;
+    for (const f of miss) {
+      engineStatus('Downloading photo engine… ' + Math.round(100 * i++ / miss.length) + '%');
+      const r = await fetch(f, { cache: 'no-cache' });
+      if (!r.ok) throw new Error(f + ': ' + r.status);
+      await c.put(f, r);
+    }
+    if (miss.length && manual) toast('Photo engine downloaded');
+  } catch (e) {
+    console.warn(e); if (manual) toast('Download failed: ' + e.message, 4000);
+  } finally { engineBusy = false; $('#engBtn').disabled = false; engineStatus(); }
+}
+$('#engBtn').onclick = () => engineDownload(true);
+$('#setNeural').checked = settings.neural;
+$('#setNeural').onchange = () => { settings.neural = $('#setNeural').checked; saveSettings(); toast(settings.neural ? 'Using the neural codec' : 'Using the classic codec'); };
+addEventListener('online', () => engineDownload(false));
+
 // ================================================================ boot
 renderOutgoing(LS.get('tp_out', null), true);
 renderIncoming();
 showTab(LS.get('tp_tab', 'send'));
 if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) $('#installHint').classList.add('hide');
-if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) navigator.serviceWorker.register('sw.js').catch(() => {});
+engineStatus();
+setTimeout(() => engineDownload(false), 2500);
 </script>
 </body>
 </html>
