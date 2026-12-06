@@ -577,25 +577,31 @@ function decodeSegments(segments) {
 }
 
 // ---------------------------------------------------------------- text transport
-const ALPHA = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%()*+,-./:;=?@_";
-const BASE = BigInt(ALPHA.length);
-const AIDX = {}; for (let i = 0; i < ALPHA.length; i++) AIDX[ALPHA[i]] = i;
-const MARK = "TP" + VERSION + ":";
-const digitsCache = {};
-function digitsFor(n) {
-  if (digitsCache[n] != null) return digitsCache[n];
-  const lim = 1n << BigInt(8 * n); let d = 0, p = 1n;
-  while (p < lim) { p *= BASE; d++; }
-  return (digitsCache[n] = d);
+// Two text alphabets. TP1 = 80 "safe" characters; TP2 = all 94 printable ASCII (more data per message).
+// Both are always readable; the sender chooses which one to write.
+const SAFE80 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%()*+,-./:;=?@_";
+let FULL94 = ""; for (let c = 33; c <= 126; c++) FULL94 += String.fromCharCode(c);
+function mkAlpha(mark, chars) {
+  const idx = {}; for (let i = 0; i < chars.length; i++) idx[chars[i]] = i;
+  return { mark, chars, n: chars.length, base: BigInt(chars.length), idx, cache: {} };
 }
-function bytesToDigits(bytes) {
+const ALPHAS = { TP1: mkAlpha("TP1:", SAFE80), TP2: mkAlpha("TP2:", FULL94) };
+const ALPHA = SAFE80, MARK = "TP1:";
+function digitsFor(n, A) {
+  A = A || ALPHAS.TP1;
+  if (A.cache[n] != null) return A.cache[n];
+  const lim = 1n << BigInt(8 * n); let d = 0, p = 1n;
+  while (p < lim) { p *= A.base; d++; }
+  return (A.cache[n] = d);
+}
+function bytesToDigits(bytes, A) {
   let v = 0n; for (const b of bytes) v = (v << 8n) | BigInt(b);
-  const d = digitsFor(bytes.length); const out = new Array(d);
-  for (let i = d - 1; i >= 0; i--) { out[i] = ALPHA[Number(v % BASE)]; v /= BASE; }
+  const d = digitsFor(bytes.length, A); const out = new Array(d);
+  for (let i = d - 1; i >= 0; i--) { out[i] = A.chars[Number(v % A.base)]; v /= A.base; }
   return out.join("");
 }
-function digitsToBytes(str, n) {
-  let v = 0n; for (const c of str) v = v * BASE + BigInt(AIDX[c]);
+function digitsToBytes(str, n, A) {
+  let v = 0n; for (const c of str) v = v * A.base + BigInt(A.idx[c]);
   const out = new Array(n);
   for (let i = n - 1; i >= 0; i--) { out[i] = Number(v & 255n); v >>= 8n; }
   if (v !== 0n) return null;
@@ -607,49 +613,54 @@ function crc16(bytes) {
   return c;
 }
 const PART_HDR = 8; // ver/id/idx/total (3) + crc (2) + symbol count (3)
-function maxBytesForChars(chars) {
-  const avail = chars - MARK.length - 2;
-  let n = 1; while (digitsFor(n + 1) <= avail) n++;
+function maxBytesForChars(chars, alpha) {
+  const A = ALPHAS[alpha || 'TP1'];
+  const avail = chars - A.mark.length - 2;
+  let n = 1; while (digitsFor(n + 1, A) <= avail) n++;
   return n;
 }
-function packPart(seg, id, idx, total) {
+function packPart(seg, id, idx, total, alpha) {
+  const A = ALPHAS[alpha || 'TP1'];
   const h = [ (VERSION << 5) | (id >> 7), ((id & 127) << 1) | (idx >> 2), ((idx & 3) << 6) | ((total - 1) << 3), 0, 0,
               (seg.count >> 16) & 255, (seg.count >> 8) & 255, seg.count & 255 ];
   const bytes = h.concat(seg.bytes);
   const c = crc16(bytes.slice(0, 3).concat(bytes.slice(5)));
   bytes[3] = c >> 8; bytes[4] = c & 255;
   const n = bytes.length;
-  return MARK + ALPHA[Math.floor(n / ALPHA.length)] + ALPHA[n % ALPHA.length] + bytesToDigits(bytes);
+  return A.mark + A.chars[Math.floor(n / A.n)] + A.chars[n % A.n] + bytesToDigits(bytes, A);
 }
-// Extract every valid part from arbitrary pasted text.
+const MARK_RE = /TP[12]:/g;
+function hasPart(text) { MARK_RE.lastIndex = 0; return MARK_RE.test(text); }
+// Extract every valid part (either alphabet) from arbitrary pasted text.
 function parseParts(text) {
   const parts = []; let pos = 0;
   for (;;) {
-    const k = text.indexOf(MARK, pos); if (k < 0) break;
-    pos = k + MARK.length;
-    const chars = []; let j = pos;
-    const need = () => (chars.length >= 2 ? digitsFor(AIDX[chars[0]] * ALPHA.length + AIDX[chars[1]]) + 2 : Infinity);
+    MARK_RE.lastIndex = pos;
+    const m = MARK_RE.exec(text); if (!m) break;
+    const A = ALPHAS[m[0].slice(0, 3)], k = m.index;
+    const chars = []; let j = k + A.mark.length;
+    const need = () => (chars.length >= 2 ? digitsFor(A.idx[chars[0]] * A.n + A.idx[chars[1]], A) + 2 : Infinity);
     while (j < text.length && chars.length < need()) {
       const c = text[j];
-      if (text.startsWith(MARK, j)) break;
-      if (AIDX[c] != null) chars.push(c);
+      if (A.idx[c] != null) chars.push(c);
       else if (!/\s/.test(c)) break;
       j++;
     }
-    if (chars.length < 2 || chars.length !== need()) { parts.push({ error: "incomplete" }); continue; }
-    const n = AIDX[chars[0]] * ALPHA.length + AIDX[chars[1]];
-    const bytes = digitsToBytes(chars.slice(2).join(""), n);
-    if (!bytes || bytes.length < PART_HDR) { parts.push({ error: "corrupt" }); continue; }
+    const fail = (e) => { parts.push(e); pos = k + A.mark.length; };   // rescan right after a bad marker
+    if (chars.length < 2 || chars.length !== need()) { fail({ error: "incomplete" }); continue; }
+    const n = A.idx[chars[0]] * A.n + A.idx[chars[1]];
+    const bytes = digitsToBytes(chars.slice(2).join(""), n, A);
+    if (!bytes || bytes.length < PART_HDR) { fail({ error: "corrupt" }); continue; }
     const ver = bytes[0] >> 5;
     const id = ((bytes[0] & 31) << 7) | (bytes[1] >> 1);
     const idx = ((bytes[1] & 1) << 2) | (bytes[2] >> 6);
     const total = ((bytes[2] >> 3) & 7) + 1;
     const crc = (bytes[3] << 8) | bytes[4];
-    if (crc16(bytes.slice(0, 3).concat(bytes.slice(5))) !== crc) { parts.push({ error: "corrupt", id, idx, total }); continue; }
-    if (ver !== VERSION) { parts.push({ error: "version", ver }); continue; }
+    if (crc16(bytes.slice(0, 3).concat(bytes.slice(5))) !== crc) { fail({ error: "corrupt", id, idx, total }); continue; }
+    if (ver !== VERSION) { fail({ error: "version", ver }); continue; }
     const count = (bytes[5] << 16) | (bytes[6] << 8) | bytes[7];
-    parts.push({ id, idx, total, seg: { bytes: bytes.slice(PART_HDR), count }, text: MARK + chars.join('') });
-    pos = j;
+    parts.push({ id, idx, total, seg: { bytes: bytes.slice(PART_HDR), count }, text: A.mark + chars.join('') });
+    pos = j;                                                            // skip the whole valid part
   }
   return parts;
 }
@@ -662,8 +673,8 @@ function mse(a, b) { let s = 0; for (let i = 0; i < a.length; i += 4) { const d0
  * opt: { parts: 1-8, chars: per message, gray, cw (0-3), roi:{cx,cy,r,g} in header units,
  *        caption, time, loc, size (force long side), onProgress } */
 function encode(src, opt) {
-  opt = Object.assign({ parts: 4, chars: 900, gray: false, cw: 2 }, opt);
-  const nb = maxBytesForChars(opt.chars) - PART_HDR;
+  opt = Object.assign({ parts: 4, chars: 900, gray: false, cw: 2, alpha: 'TP2' }, opt);
+  const nb = maxBytesForChars(opt.chars, opt.alpha) - PART_HDR;
   const budgets = new Array(opt.parts).fill(nb);
   const long = Math.max(src.w, src.h);
   const refLong = Math.min(long, 640);
@@ -699,7 +710,7 @@ function encode(src, opt) {
     }
   }
   const id = Math.floor(Math.random() * 4096);
-  const parts = best.segs.map((s, i) => packPart(s, id, i, best.segs.length));
+  const parts = best.segs.map((s, i) => packPart(s, id, i, best.segs.length, opt.alpha));
   return { parts, id, w: best.w, h: best.h, psnr: 10 * Math.log10(255 * 255 / best.e), decoded: best.dec };
 }
 
@@ -717,6 +728,6 @@ function timeToDate(t) { return new Date(EPOCH + t * 60000); }
 function dateToTime(d) { return Math.max(0, Math.min(16777215, Math.floor((d.getTime() - EPOCH) / 60000))); }
 
 const api = { encode, decode, parseParts, encodeAt, decodeSegments, packPart, maxBytesForChars, resize, upscaleBilinear, upscale,
-  timeToDate, dateToTime, ALPHA, MARK, VERSION, TUNE, setLimit: (v) => { LIMIT = v; } };
+  timeToDate, dateToTime, ALPHA, MARK, ALPHAS, FULL94, hasPart, VERSION, TUNE, setLimit: (v) => { LIMIT = v; } };
 if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.TPCodec = api;
 })(typeof self !== 'undefined' ? self : this);
