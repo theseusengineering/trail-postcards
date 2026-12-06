@@ -179,6 +179,20 @@ ol.help{padding-left:20px;margin:6px 0} ol.help li{margin:6px 0}
     <button class="btn-soft" id="testBtn">Copy test postcard</button>
   </div>
   <div class="card">
+    <h2>Character test</h2>
+    <p class="muted" style="margin-top:0">Checks which kinds of characters ZOLEO carries intact. Fancier characters fit more photo into each message, but only if ZOLEO counts them as one character each.</p>
+    <ol class="help" style="font-size:14px">
+      <li>Pick a length, then tap a Copy button.</li>
+      <li>Paste it into ZOLEO and send it to yourself. Note whether ZOLEO lets you send it and what its character counter shows.</li>
+      <li>When it arrives, copy it from ZOLEO and tap <b>Check returned test</b>.</li>
+    </ol>
+    <label class="field"><span>Test length (characters)</span><div class="seg" id="ctLenSeg"></div></label>
+    <div class="copylist" id="ctButtons"></div>
+    <button class="btn-big" id="ctCheck" style="margin-top:10px">🔍 Check returned test</button>
+    <textarea id="ctBox" class="hide" placeholder="Paste the returned test message here" style="margin-top:8px"></textarea>
+    <div id="ctResults" style="margin-top:10px"></div>
+  </div>
+  <div class="card">
     <h2>Storage</h2>
     <p class="muted" style="margin-top:0">Postcards are stored on this phone only.</p>
     <button class="btn-ghost" id="clearHist" style="color:var(--red)">Delete all history</button>
@@ -248,9 +262,15 @@ async function copyText(text) {
 }
 
 // ---------- drawing helpers
-function drawDecoded(canvas, dec) {
-  canvas.width = dec.w; canvas.height = dec.h;
-  canvas.getContext('2d').putImageData(new ImageData(dec.rgba, dec.w, dec.h), 0, 0);
+// Draw a decoded postcard. Full-size views are enlarged with a cubic filter (cleaner edges than the browser's).
+function drawDecoded(canvas, dec, small) {
+  let w = dec.w, h = dec.h, px = dec.rgba;
+  if (!small) {
+    const k = Math.max(1, Math.min(4, 1200 / Math.max(w, h)));
+    if (k > 1.05) { const tw = Math.round(w * k), th = Math.round(h * k); px = C.upscale(dec.rgba, w, h, tw, th, 'cubic'); w = tw; h = th; }
+  }
+  canvas.width = w; canvas.height = h;
+  canvas.getContext('2d').putImageData(new ImageData(px, w, h), 0, 0);
 }
 function metaText(h) {
   const bits = [];
@@ -543,9 +563,7 @@ function renderIncoming() {
 }
 $('#recvClear').onclick = () => { incoming = null; LS.set('tp_in', null); renderIncoming(); };
 async function savePhoto(srcCanvas) {
-  const k = 2, c = document.createElement('canvas'); c.width = srcCanvas.width * k; c.height = srcCanvas.height * k;
-  const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(srcCanvas, 0, 0, c.width, c.height);
-  const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.92));
+  const blob = await new Promise((r) => srcCanvas.toBlob(r, 'image/jpeg', 0.92));
   const file = new File([blob], 'postcard-' + Date.now() + '.jpg', { type: 'image/jpeg' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
@@ -572,7 +590,7 @@ function renderHistory() {
     el.appendChild(it);
     setTimeout(() => {
       try {
-        const d = decodeTexts(e.parts); drawDecoded(cv, d);
+        const d = decodeTexts(e.parts); drawDecoded(cv, d, true);
         lab.innerHTML = '<b>' + (e.dir === 'sent' ? 'Sent' : 'Received') + '</b> · ' + new Date(e.ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) +
           (d.header.caption ? '<br>' + esc(d.header.caption.slice(0, 40)) : '');
       } catch (err) { lab.textContent = 'Could not decode'; }
@@ -601,6 +619,74 @@ $('#testBtn').onclick = async () => {
   const r = await runEncode({ w, h, data: d }, { parts: 1, chars: settings.chars, size: 192, caption: 'Test card: ' + settings.chars + ' characters' });
   if (await copyText(r.parts[0])) toast('Copied a ' + r.parts[0].length + '-character test postcard', 3000);
 };
+
+// ================================================================ CHARACTER TEST
+const CT = (() => {
+  const ascii = C.ALPHA.split('');
+  const latin = ascii.slice();
+  for (let c = 0xC0; c <= 0x17F && latin.length < 256; c++) if (c !== 0xD7 && c !== 0xF7) latin.push(String.fromCodePoint(c));
+  const cjk = []; for (let c = 0; c < 16384; c++) cjk.push(String.fromCodePoint(0x4E00 + c));
+  return {
+    A: { name: 'Standard (now)', bits: Math.log2(80), chars: ascii },
+    L: { name: 'Accented letters', bits: 8, chars: latin },
+    K: { name: 'Chinese characters', bits: 14, chars: cjk },
+  };
+})();
+let ctLen = LS.get('tp_ctlen', 900);
+function ctPayload(code, n) {
+  let a = (code.charCodeAt(0) * 100003 + n) >>> 0;           // mulberry32
+  const rnd = () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const al = CT[code].chars, out = [];
+  for (let i = 0; i < n; i++) out.push(al[Math.floor(rnd() * al.length)]);
+  return out;
+}
+function ctMessage(code, total) {
+  const head = 'TPT:' + code + total + ':';
+  return head + ctPayload(code, total - head.length).join('');
+}
+function ctCheckText(text) {
+  const k = text.indexOf('TPT:');
+  if (k < 0) return null;
+  const m = /^TPT:([ALK])(\d+):/.exec(text.slice(k));
+  if (!m) return null;
+  const code = m[1], total = +m[2], head = m[0];
+  const expect = ctPayload(code, total - head.length);
+  const got = Array.from(text.slice(k + head.length).replace(/\s+/g, ''));
+  let ok = 0; while (ok < expect.length && got[ok] === expect[ok]) ok++;
+  const bytes = new TextEncoder().encode(head + expect.join('')).length;
+  return { code, total, ok, expected: expect.length, intact: ok === expect.length, bytes };
+}
+function ctRender() {
+  segControl($('#ctLenSeg'), [100, 300, 600, 900], ctLen, (v) => { ctLen = v; LS.set('tp_ctlen', v); ctRender(); });
+  const bl = $('#ctButtons'); bl.innerHTML = '';
+  for (const code of ['A', 'L', 'K']) {
+    const t = CT[code], b = document.createElement('button');
+    const gain = t.bits / Math.log2(80);
+    b.innerHTML = '<span>Copy ' + t.name + ' test</span><span class="muted">' + (code === 'A' ? 'baseline' : '×' + gain.toFixed(2) + ' data') + '</span>';
+    b.onclick = async () => { const msg = ctMessage(code, ctLen); if (await copyText(msg)) toast('Copied ' + Array.from(msg).length + '-character ' + t.name.toLowerCase() + ' test'); };
+    bl.appendChild(b);
+  }
+  const res = LS.get('tp_ctres', []);
+  $('#ctResults').innerHTML = res.map((r) => {
+    const t = CT[r.code], line = t.name + ' × ' + r.total;
+    const verdict = r.intact ? '✓ arrived intact' : r.ok === 0 ? '✗ changed from the first character' : '✗ only the first ' + r.ok + ' of ' + r.expected + ' characters intact';
+    const per = r.intact ? ' · carries about ' + Math.round((r.total - 8) * t.bits / 8) + ' bytes per ' + r.total + '-char message' : '';
+    return '<div class="' + (r.intact ? 'pill' : 'warn') + '" style="display:block;margin:6px 0;border-radius:10px;padding:8px 10px">' + line + ': ' + verdict + per + '<br><span class="muted">' + new Date(r.ts).toLocaleString() + ' · ' + r.bytes + ' bytes as UTF-8</span></div>';
+  }).join('');
+}
+function ctAdd(text) {
+  const r = ctCheckText(text || '');
+  if (!r) { toast('No character test found in that text', 3000); return; }
+  r.ts = Date.now();
+  const res = LS.get('tp_ctres', []); res.unshift(r); LS.set('tp_ctres', res.slice(0, 12));
+  ctRender(); toast(r.intact ? 'Intact ✓' : 'Damaged: see results', 3000);
+}
+$('#ctCheck').onclick = async () => {
+  try { ctAdd(await navigator.clipboard.readText()); }
+  catch (e) { $('#ctBox').classList.remove('hide'); $('#ctBox').focus(); toast('Paste into the box instead'); }
+};
+$('#ctBox').addEventListener('input', () => { const v = $('#ctBox').value; if (v.includes('TPT:')) { ctAdd(v); $('#ctBox').value = ''; } });
+ctRender();
 
 // ================================================================ boot
 renderOutgoing(LS.get('tp_out', null), true);
