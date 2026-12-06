@@ -1,5 +1,5 @@
 // Offline cache: serve from cache instantly, refresh in the background when online.
-const CACHE = 'tp-v1';
+const CACHE = 'tp-v2';
 const FILES = ['./', 'index.html', 'codec.js', 'worker.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
