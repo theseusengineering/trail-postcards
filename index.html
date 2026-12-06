@@ -167,7 +167,7 @@ ol.help{padding-left:20px;margin:6px 0} ol.help li{margin:6px 0}
     <ol class="help">
       <li><b>Sending:</b> Send tab → choose photo → crop → <i>Make postcard</i>. Copy each message and send it to the other person in the ZOLEO app.</li>
       <li><b>Receiving:</b> in ZOLEO, press and hold each postcard message → Copy → Receive tab → <i>Paste message</i>. The photo appears after message 1 and gets sharper with each one.</li>
-      <li>Messages start with <span class="pill">TP1:</span>. Don't edit them. Extra text around them doesn't matter.</li>
+      <li>Messages start with <span class="pill">TP2:</span> (or <span class="pill">TP1:</span>). Don't edit them. Extra text around them doesn't matter.</li>
     </ol>
     <div class="warn" id="installHint">Before you lose signal: open this page once with internet. On iPhone Safari, tap Share → <b>Add to Home Screen</b> so it works fully offline.</div>
   </div>
@@ -175,6 +175,7 @@ ol.help{padding-left:20px;margin:6px 0} ol.help li{margin:6px 0}
     <h2>Message size</h2>
     <label class="field"><span>Characters per message (ZOLEO app-to-app is about 950; keep some margin)</span><input type="number" id="setChars" min="120" max="2000" step="10"></label>
     <label class="field"><span>Default number of messages per postcard</span><div class="seg" id="setPartsSeg"></div></label>
+    <div class="switch"><span>Safe characters only <span class="muted">(about 4% less data; use if the Full ASCII test fails)</span></span><input type="checkbox" id="setSafe"></div>
     <p class="muted">To check the limit, copy a test postcard and paste it into ZOLEO. If ZOLEO accepts it, the other person can paste it into Receive and should see a test pattern.</p>
     <button class="btn-soft" id="testBtn">Copy test postcard</button>
   </div>
@@ -218,7 +219,7 @@ const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { toast('Storage full: delete some history'); } },
 };
-const settings = Object.assign({ chars: 900, parts: 4 }, LS.get('tp_settings', {}));
+const settings = Object.assign({ chars: 900, parts: 4, alpha: 'TP2' }, LS.get('tp_settings', {}));
 const saveSettings = () => LS.set('tp_settings', settings);
 $('#ver').textContent = C.VERSION;
 
@@ -465,7 +466,7 @@ $('#makeBtn').onclick = async () => {
       roi = { cx: Math.round((focus.x - crop.x) / crop.w * 255), cy: Math.round((focus.y - crop.y) / crop.h * 255),
               r: Math.max(1, Math.min(127, Math.round(focusRadius() / Math.max(crop.w, crop.h) * 127))), g: 1 };
     }
-    const opt = { parts: partsChoice, chars: settings.chars, gray: $('#gray').checked, caption: $('#caption').value.trim() || undefined,
+    const opt = { parts: partsChoice, chars: settings.chars, alpha: settings.alpha, gray: $('#gray').checked, caption: $('#caption').value.trim() || undefined,
                   time: C.dateToTime(new Date()), loc: loc || undefined, roi: roi || undefined };
     const r = await runEncode({ w, h, data }, opt, (sz) => setBtn('Trying ' + sz + 'px…'));
     const out = { id: r.id, parts: r.parts, copied: r.parts.map(() => false), ts: Date.now() };
@@ -542,7 +543,7 @@ $('#pasteBtn').onclick = async () => {
 };
 $('#pasteBox').addEventListener('input', () => {
   const v = $('#pasteBox').value;
-  if (v.includes(C.MARK)) { addIncomingText(v); $('#pasteBox').value = ''; }
+  if (C.hasPart(v)) { addIncomingText(v); $('#pasteBox').value = ''; }
 });
 function renderIncoming() {
   const dots = $('#dots'); dots.innerHTML = '';
@@ -605,6 +606,8 @@ $('#clearHist').onclick = () => { if (confirm('Delete all saved postcards on thi
 
 // ================================================================ SETTINGS
 $('#setChars').value = settings.chars;
+$('#setSafe').checked = settings.alpha === 'TP1';
+$('#setSafe').onchange = () => { settings.alpha = $('#setSafe').checked ? 'TP1' : 'TP2'; saveSettings(); toast(settings.alpha === 'TP1' ? 'Using safe characters (TP1)' : 'Using full ASCII (TP2)'); };
 $('#setChars').onchange = () => { const v = Math.max(120, Math.min(2000, +$('#setChars').value || 900)); settings.chars = v; $('#setChars').value = v; saveSettings(); toast('Messages will be up to ' + v + ' characters'); };
 segControl($('#setPartsSeg'), [1, 2, 3, 4, 6], settings.parts, (v) => { settings.parts = v; partsChoice = v; saveSettings(); buildPartsSeg(); });
 $('#testBtn').onclick = async () => {
@@ -616,7 +619,7 @@ $('#testBtn').onclick = async () => {
     d[i] = cols[0] * k; d[i + 1] = cols[1] * k; d[i + 2] = cols[2] * k; d[i + 3] = 255;
     if (((x >> 4) + (y >> 4)) % 2 === 0 && y > h * 0.75) { d[i] = d[i + 1] = d[i + 2] = 255; }
   }
-  const r = await runEncode({ w, h, data: d }, { parts: 1, chars: settings.chars, size: 192, caption: 'Test card: ' + settings.chars + ' characters' });
+  const r = await runEncode({ w, h, data: d }, { parts: 1, chars: settings.chars, alpha: settings.alpha, size: 192, caption: 'Test card: ' + settings.chars + ' characters' });
   if (await copyText(r.parts[0])) toast('Copied a ' + r.parts[0].length + '-character test postcard', 3000);
 };
 
@@ -627,7 +630,8 @@ const CT = (() => {
   for (let c = 0xC0; c <= 0x17F && latin.length < 256; c++) if (c !== 0xD7 && c !== 0xF7) latin.push(String.fromCodePoint(c));
   const cjk = []; for (let c = 0; c < 16384; c++) cjk.push(String.fromCodePoint(0x4E00 + c));
   return {
-    A: { name: 'Standard (now)', bits: Math.log2(80), chars: ascii },
+    A: { name: 'Safe ASCII (TP1)', bits: Math.log2(80), chars: ascii },
+    F: { name: 'Full ASCII (TP2)', bits: Math.log2(94), chars: C.FULL94.split('') },
     L: { name: 'Accented letters', bits: 8, chars: latin },
     K: { name: 'Chinese characters', bits: 14, chars: cjk },
   };
@@ -647,19 +651,20 @@ function ctMessage(code, total) {
 function ctCheckText(text) {
   const k = text.indexOf('TPT:');
   if (k < 0) return null;
-  const m = /^TPT:([ALK])(\d+):/.exec(text.slice(k));
+  const m = /^TPT:([AFLK])(\d+):/.exec(text.slice(k));
   if (!m) return null;
   const code = m[1], total = +m[2], head = m[0];
   const expect = ctPayload(code, total - head.length);
   const got = Array.from(text.slice(k + head.length).replace(/\s+/g, ''));
   let ok = 0; while (ok < expect.length && got[ok] === expect[ok]) ok++;
   const bytes = new TextEncoder().encode(head + expect.join('')).length;
-  return { code, total, ok, expected: expect.length, intact: ok === expect.length, bytes };
+  const diff = ok < expect.length ? { sent: expect[ok], got: got.slice(ok, ok + 6).join('') } : null;
+  return { code, total, ok, expected: expect.length, intact: ok === expect.length, bytes, diff };
 }
 function ctRender() {
-  segControl($('#ctLenSeg'), [100, 300, 600, 900], ctLen, (v) => { ctLen = v; LS.set('tp_ctlen', v); ctRender(); });
+  segControl($('#ctLenSeg'), [300, 600, 900, 908], ctLen, (v) => { ctLen = v; LS.set('tp_ctlen', v); ctRender(); });
   const bl = $('#ctButtons'); bl.innerHTML = '';
-  for (const code of ['A', 'L', 'K']) {
+  for (const code of ['F', 'A', 'L', 'K']) {
     const t = CT[code], b = document.createElement('button');
     const gain = t.bits / Math.log2(80);
     b.innerHTML = '<span>Copy ' + t.name + ' test</span><span class="muted">' + (code === 'A' ? 'baseline' : '×' + gain.toFixed(2) + ' data') + '</span>';
@@ -669,7 +674,8 @@ function ctRender() {
   const res = LS.get('tp_ctres', []);
   $('#ctResults').innerHTML = res.map((r) => {
     const t = CT[r.code], line = t.name + ' × ' + r.total;
-    const verdict = r.intact ? '✓ arrived intact' : r.ok === 0 ? '✗ changed from the first character' : '✗ only the first ' + r.ok + ' of ' + r.expected + ' characters intact';
+    const verdict = r.intact ? '✓ arrived intact' : (r.ok === 0 ? '✗ changed from the first character' : '✗ only the first ' + r.ok + ' of ' + r.expected + ' characters intact') +
+      (r.diff ? (r.diff.got ? ' (sent ' + esc(JSON.stringify(r.diff.sent)) + ', got ' + esc(JSON.stringify(r.diff.got)) + '…)' : ' (cut off)') : '');
     const per = r.intact ? ' · carries about ' + Math.round((r.total - 8) * t.bits / 8) + ' bytes per ' + r.total + '-char message' : '';
     return '<div class="' + (r.intact ? 'pill' : 'warn') + '" style="display:block;margin:6px 0;border-radius:10px;padding:8px 10px">' + line + ': ' + verdict + per + '<br><span class="muted">' + new Date(r.ts).toLocaleString() + ' · ' + r.bytes + ' bytes as UTF-8</span></div>';
   }).join('');
