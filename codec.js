@@ -16,7 +16,7 @@ const TWO32 = 4294967296;      // 2^32
 const STOP = { stop: true };
 
 // ---------------------------------------------------------------- adaptive bit model
-const TUNE = { limit: 30000, d1: 0.5, d0: 0.5, exhaustive: true, ctx: 2, signctx: 1 };
+const TUNE = { limit: 30000, d1: 0.5, d0: 0.5, exhaustive: true, ctx: 2, signctx: 1, rdo: 1.15, rdoPar: 1, up: 'cubic', cwSearch: true };
 let LIMIT = 30000;
 function Model() { this.n0 = 0; this.n1 = 0; }
 function p0of(m) {
@@ -425,6 +425,40 @@ function resize(src, sw, sh, tw, th) {
   pass((x, y, c) => tmp[(y * tw + x) * 4 + c], th, tw, sh, (x, y, a, b, c, d) => { const o = (y * tw + x) * 4; out[o] = a; out[o + 1] = b; out[o + 2] = c; out[o + 3] = d; });
   return out;
 }
+// Separable kernel upscaler (display + size selection). kind: 'bilinear' | 'cubic' | 'lanczos'
+function kern(kind, x) {
+  x = Math.abs(x);
+  if (kind === 'cubic') { const a = -0.5; return x < 1 ? (a + 2) * x * x * x - (a + 3) * x * x + 1 : x < 2 ? a * x * x * x - 5 * a * x * x + 8 * a * x - 4 * a : 0; }
+  if (kind === 'lanczos') { if (x < 1e-9) return 1; if (x >= 3) return 0; const px = Math.PI * x; return 3 * Math.sin(px) * Math.sin(px / 3) / (px * px); }
+  return x < 1 ? 1 - x : 0;
+}
+function upscale(src, sw, sh, tw, th, kind) {
+  kind = kind || TUNE.up;
+  if (kind === 'bilinear') return upscaleBilinear(src, sw, sh, tw, th);
+  const R = kind === 'lanczos' ? 3 : 2;
+  const taps = (n, sn) => {
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const c = (i + 0.5) * sn / n - 0.5, f = Math.floor(c), idx = [], w = []; let sum = 0;
+      for (let k = f - R + 1; k <= f + R; k++) { const v = kern(kind, c - k); idx.push(Math.max(0, Math.min(sn - 1, k))); w.push(v); sum += v; }
+      out.push({ idx, w: w.map((v) => v / sum) });
+    }
+    return out;
+  };
+  const tx = taps(tw, sw), ty = taps(th, sh);
+  const tmp = new Float32Array(tw * sh * 4), out = new Uint8ClampedArray(tw * th * 4);
+  for (let y = 0; y < sh; y++) for (let x = 0; x < tw; x++) {
+    const t = tx[x]; let a = 0, b = 0, c = 0;
+    for (let k = 0; k < t.idx.length; k++) { const o = (y * sw + t.idx[k]) * 4, wk = t.w[k]; a += src[o] * wk; b += src[o + 1] * wk; c += src[o + 2] * wk; }
+    const o = (y * tw + x) * 4; tmp[o] = a; tmp[o + 1] = b; tmp[o + 2] = c;
+  }
+  for (let y = 0; y < th; y++) { const t = ty[y]; for (let x = 0; x < tw; x++) {
+    let a = 0, b = 0, c = 0;
+    for (let k = 0; k < t.idx.length; k++) { const o = (t.idx[k] * tw + x) * 4, wk = t.w[k]; a += tmp[o] * wk; b += tmp[o + 1] * wk; c += tmp[o + 2] * wk; }
+    const o = (y * tw + x) * 4; out[o] = a; out[o + 1] = b; out[o + 2] = c; out[o + 3] = 255;
+  } }
+  return out;
+}
 function upscaleBilinear(src, sw, sh, tw, th) {
   const out = new Uint8ClampedArray(tw * th * 4);
   const sx = sw / tw, sy = sh / th;
@@ -466,6 +500,35 @@ function readHeader(io) {
   return h;
 }
 
+/* Encoder-only rate-distortion tweak: a coefficient that would become significant with no
+ * significant neighbour or parent is coded in the most expensive context. If it is only just
+ * over its bitplane threshold it buys little quality for many bits, so defer it one plane. */
+function demoteIsolated(C, t) {
+  const q0 = Int32Array.from(C.q), PW = C.W;
+  for (const b of C.bands) {
+    if (b.orient === 0) continue;
+    const par = b.parent;
+    for (let y = 0; y < b.h; y++) for (let x = 0; x < b.w; x++) {
+      const i = (b.y + y) * PW + b.x + x, m = q0[i];
+      if (m < 2) continue;
+      let k = 1; while (k * 2 <= m) k *= 2;            // m in [k, 2k)
+      if (m >= t * k) continue;
+      let iso = true;
+      for (let dy = -1; dy <= 1 && iso; dy++) for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= b.w || yy >= b.h) continue;
+        if (q0[(b.y + yy) * PW + b.x + xx] >= k) { iso = false; break; }
+      }
+      if (iso && par && TUNE.rdoPar) {
+        const px = Math.min(x >> 1, par.w - 1), py = Math.min(y >> 1, par.h - 1);
+        if (q0[(par.y + py) * PW + par.x + px] >= k) iso = false;
+      }
+      if (iso) C.q[i] = k - 1;
+    }
+  }
+}
+
 function encodeAt(rgba, W, H, opt, budgets) {
   const S = setup(W, H, opt.gray, opt.cw, opt.roi);
   const planes = toPlanes(rgba, W, H, opt.gray);
@@ -481,6 +544,7 @@ function encodeAt(rgba, W, H, opt, budgets) {
       if (m > maxq) maxq = m;
     }
   });
+  if (TUNE.rdo) for (const C of S.chans) demoteIsolated(C, TUNE.rdo);
   let maxPlane = 0; while ((2 << maxPlane) <= maxq) maxPlane++;
   maxPlane = Math.min(maxPlane, 31);
   const io = new SegEnc(budgets);
@@ -614,13 +678,25 @@ function encode(src, opt) {
     const w = Math.max(1, Math.round(src.w * s / long)), h = Math.max(1, Math.round(src.h * s / long));
     if (w > 1024 || h > 1024) break;
     const img = resize(src.data, src.w, src.h, w, h);
-    const segs = encodeAt(img, w, h, opt, budgets);
-    const dec = decodeSegments(segs);
-    const up = upscaleBilinear(dec.rgba, w, h, rw, rh);
-    const e = mse(up, ref);
-    if (opt.onProgress) opt.onProgress(s, e);
-    if (!best || e < best.e) { best = { e, w, h, segs, dec }; worse = 0; }
+    const tryIt = (o) => {
+      const segs = encodeAt(img, w, h, o, budgets);
+      const dec = decodeSegments(segs);
+      return { e: mse(upscale(dec.rgba, w, h, rw, rh), ref), w, h, segs, dec, img, cw: o.cw };
+    };
+    const r = tryIt(opt);
+    if (opt.onProgress) opt.onProgress(s, r.e);
+    if (!best || r.e < best.e) { best = r; worse = 0; }
     else if (++worse >= 3 && !TUNE.exhaustive) break;
+  }
+  if (TUNE.cwSearch && !opt.gray) {
+    for (const cw of [0, 1, 2, 3]) {
+      if (cw === best.cw) continue;
+      const o = Object.assign({}, opt, { cw });
+      const segs = encodeAt(best.img, best.w, best.h, o, budgets);
+      const dec = decodeSegments(segs);
+      const e = mse(upscale(dec.rgba, best.w, best.h, rw, rh), ref);
+      if (e < best.e) best = Object.assign({}, best, { e, segs, dec, cw });
+    }
   }
   const id = Math.floor(Math.random() * 4096);
   const parts = best.segs.map((s, i) => packPart(s, id, i, best.segs.length));
@@ -640,7 +716,7 @@ function decode(parts) {
 function timeToDate(t) { return new Date(EPOCH + t * 60000); }
 function dateToTime(d) { return Math.max(0, Math.min(16777215, Math.floor((d.getTime() - EPOCH) / 60000))); }
 
-const api = { encode, decode, parseParts, encodeAt, decodeSegments, packPart, maxBytesForChars, resize, upscaleBilinear,
+const api = { encode, decode, parseParts, encodeAt, decodeSegments, packPart, maxBytesForChars, resize, upscaleBilinear, upscale,
   timeToDate, dateToTime, ALPHA, MARK, VERSION, TUNE, setLimit: (v) => { LIMIT = v; } };
 if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.TPCodec = api;
 })(typeof self !== 'undefined' ? self : this);
